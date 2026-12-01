@@ -14,8 +14,6 @@ export function limpiarHtml(html) {
     "h1", "h2", "h3", "h4", "h5", "h6", "li", "dt", "dd", "figure", "figcaption",
   ]);
   const omitir = new Set(["script", "style", "template", "noscript"]);
-  let nivelCasosDeUso = 0;
-  let seccionFinalizada = false;
 
   function leer(nodos) {
     let texto = "";
@@ -24,7 +22,6 @@ export function limpiarHtml(html) {
       if (forzado || (texto && !texto.endsWith("\n"))) texto += "\n";
     }
     for (const nodo of nodos) {
-      if (seccionFinalizada) break;
       if (nodo.nodeType === 3) {
         texto += nodo.nodeValue.replace(/[ \t\f\r\n\u00a0]+/g, " ");
         continue;
@@ -32,16 +29,6 @@ export function limpiarHtml(html) {
       if (nodo.nodeType !== 1) continue;
       const etiqueta = nodo.localName.toLowerCase();
       if (omitir.has(etiqueta)) continue;
-      const encabezado = /^h([1-6])$/.exec(etiqueta);
-      if (encabezado) {
-        const nivel = Number(encabezado[1]);
-        if (esCasosDeUso(nodo.textContent)) {
-          nivelCasosDeUso = nivel;
-        } else if (nivelCasosDeUso && nivel <= nivelCasosDeUso) {
-          seccionFinalizada = true;
-          break;
-        }
-      }
 
       if (etiqueta === "br" || etiqueta === "hr") {
         salto(true);
@@ -84,30 +71,5 @@ export function limpiarHtml(html) {
     .replace(/[ \t]*\n[ \t]*/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-  return cortarDespuesDeCasos(limpio);
-}
-
-function esCasosDeUso(titulo) {
-  return /^casos\s+de\s+uso\s*[:,.]?$/i.test(titulo.trim());
-}
-
-function cortarDespuesDeCasos(texto) {
-  const lineas = texto.split("\n");
-  let nivelCasosMarkdown = 0;
-  for (const [indice, linea] of lineas.entries()) {
-    const encabezado = /^(#{1,6})[ \t]+(.+)$/.exec(linea.trim());
-    const titulo = encabezado ? encabezado[2] : linea.trim();
-    if (/^historia\s+(?:de\s+la\s+marca|del\s+producto)(?:\s*[:,.]\s*.*)?$/i.test(titulo)) {
-      return lineas.slice(0, indice).join("\n").trim() || null;
-    }
-    if (encabezado) {
-      const nivel = encabezado[1].length;
-      if (esCasosDeUso(titulo)) {
-        nivelCasosMarkdown = nivel;
-      } else if (nivelCasosMarkdown && nivel <= nivelCasosMarkdown) {
-        return lineas.slice(0, indice).join("\n").trim() || null;
-      }
-    }
-  }
-  return texto || null;
+  return limpio || null;
 }
