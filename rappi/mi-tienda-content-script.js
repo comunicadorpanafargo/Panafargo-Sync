@@ -42,12 +42,20 @@ const TEXTO_LINK_MULTIPLES_IMAGENES = "Cárgalas aquí";
 const TEXTO_TITULO_REVISION_IMAGENES = "Carga las imágenes y revisa la información";
 const TEXTO_BOTON_CONTINUAR = "Continuar";
 const TEXTO_BOTON_CREAR_PRODUCTOS = "Crear productos";
-const CLAVE_REINTENTO_404 = "panafargoSync:zipReloadIntento";
-const ESPERAS_REINTENTO_404_MS = [60000]; // 1 minuto, un solo intento de recarga
-const DURACION_BARRA_REINTENTO_404_MS = 58000;
-let timerReintento404 = null;
-let intervaloProgresoReintento404 = null;
-let barraProgresoReintento404 = null;
+// ---- Corrida de subida: constantes y estado ----
+const CLAVE_CORRIDA_SESSION = "panafargoSync:corrida"; // sobrevive a las recargas de la pestaña
+const CLAVE_CORRIDA_STORAGE = "panafargo_corrida"; // espejo para el popup y el reporte
+const FASES_TERMINALES = new Set(["completa", "abortada", "incompleta"]);
+const MAX_ESPERA_VERIFICACION_MS = 20 * 60 * 1000; // tope total esperando que todo esté completo
+const MAX_ESPERA_RED_MS = 15 * 60 * 1000; // tope esperando a que terminen las subidas en curso
+const SONDEO_VERIFICACION_MS = 4000;
+const RED_QUIETA_MS = 25000; // sin subidas en curso ni actividad => recargar no corta nada
+const ESPERA_SIN_TRACKER_MS = 120000; // plan B si no hay lectura de red
+const ESPACIO_ENTRE_RECARGAS_MS = 45000;
+const MAX_RECARGAS = 8;
+const VIGENCIA_CORRIDA_MS = 45 * 60 * 1000;
+const ATRIBUTO_RED = "data-panafargo-net";
+let datosCorridaActual = null;
 
 const SELECTOR_INPUT_PLANTILLA_ASOCIACION =
   'input.file[type="file"][accept=".csv,.xlsx"], input[type="file"][accept*=".xlsx"]';
@@ -71,48 +79,302 @@ function esperarBotonHabilitadoConTexto(texto, timeoutMs) {
 }
 
 /**
- * Si esta carga de página viene de una auto-recarga programada tras
- * el "glitch" de página no encontrada (ver esperarResultadoProcesamientoZip),
- * revisa si la pantalla sigue rota. Si ya se ve bien, limpia la marca.
- * Si sigue rota, agota el único reintento y deja la pantalla para
- * revisión manual. Esto sobrevive a la recarga porque usa sessionStorage de la
- * pestaña (el estado en memoria del content script se pierde con cada
- * recarga real de la página).
+ * Si la pestaña se recargó en medio de una corrida (la recarga solo se
+ * hace cuando NO hay subidas en curso, ver intentarRecargaSegura), se
+ * retoma aquí: se vuelve a verificar la pantalla y SOLO se crean los
+ * productos si todos están completos. Si la página se recargó justo
+ * mientras se creaban, NO se vuelve a pulsar "Crear productos".
  */
-(async function revisarReintento404AlCargar() {
-  const intentoGuardado = sessionStorage.getItem(CLAVE_REINTENTO_404);
-  if (intentoGuardado === null) return;
-
-  const intento = parseInt(intentoGuardado, 10);
-  const siguePagina404 = normalizarTexto(document.body?.innerText).includes("pagina no encontrada");
-
-  if (siguePagina404) {
-    if (intento >= ESPERAS_REINTENTO_404_MS.length) {
-      sessionStorage.removeItem(CLAVE_REINTENTO_404);
-      return; // se agotaron los reintentos; queda como está para revisión manual
-    }
-    sessionStorage.setItem(CLAVE_REINTENTO_404, String(intento + 1));
-    timerReintento404 = setTimeout(() => location.reload(), ESPERAS_REINTENTO_404_MS[intento]);
+(async function reanudarCorridaAlCargar() {
+  const c = leerCorrida();
+  if (!c || FASES_TERMINALES.has(c.fase)) return;
+  if (Date.now() - (c.iniciada || 0) > VIGENCIA_CORRIDA_MS) {
+    terminarCorrida(c, "abortada", "La corrida anterior caducó (más de 45 min). No se continuó ni se creó nada.", true);
     return;
   }
-
-  // La recarga resolvió la vista de error; continúa la creación, pero
-  // nunca pulsa "Asociar productos".
-  sessionStorage.removeItem(CLAVE_REINTENTO_404);
-  continuarYCcrearProductos()
-    .catch((err) => console.error("No se pudo continuar la creación de productos tras la recarga:", err));
+  if (c.fase === "creando") {
+    terminarCorrida(
+      c,
+      "abortada",
+      'La página se recargó mientras se creaban los productos. No se volvió a pulsar "Crear productos"; revisa el estado en Mi Tienda.',
+      true
+    );
+    return;
+  }
+  await dormir(1500);
+  const panel = mostrarProgresoCargaImagenes();
+  try {
+    await verificarYCrear(c, panel);
+  } catch (err) {
+    terminarCorrida(c, "abortada", `Fallo inesperado: ${err.message}. No se crearon productos.`, true);
+  } finally {
+    panel.quitar();
+  }
 })();
+
+// ---------------- Corrida: estado persistente ----------------
+
+function dormir(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function extensionViva() {
+  try {
+    return Boolean(chrome.runtime?.id);
+  } catch (_) {
+    return false;
+  }
+}
+
+function leerCorrida() {
+  try {
+    return JSON.parse(sessionStorage.getItem(CLAVE_CORRIDA_SESSION) || "null");
+  } catch (_) {
+    return null;
+  }
+}
+
+function corridaEnCurso() {
+  const c = leerCorrida();
+  return Boolean(c && !FASES_TERMINALES.has(c.fase) && Date.now() - (c.iniciada || 0) < VIGENCIA_CORRIDA_MS);
+}
+
+function guardarCorrida(c, mensaje) {
+  if (mensaje) c.mensaje = mensaje;
+  c.actualizada = Date.now();
+  try {
+    sessionStorage.setItem(CLAVE_CORRIDA_SESSION, JSON.stringify(c));
+  } catch (_) {}
+  try {
+    chrome.storage.local.set({ [CLAVE_CORRIDA_STORAGE]: c });
+  } catch (_) {}
+}
+
+function anotar(c, texto) {
+  if (!c.linea) c.linea = [];
+  c.linea.push({ t: new Date().toISOString(), m: texto });
+  if (c.linea.length > 200) c.linea.splice(0, c.linea.length - 200);
+}
+
+function terminarCorrida(c, fase, mensaje, esError) {
+  c.fase = fase;
+  c.red = resumenRed() || c.red || null;
+  anotar(c, mensaje);
+  guardarCorrida(c, mensaje);
+  mostrarResultadoFinal(fase === "completa" ? "Productos creados" : "Subida detenida", mensaje, esError);
+}
+
+function mostrarResultadoFinal(titulo, detalle, esError) {
+  document.getElementById("panafargo-resultado")?.remove();
+  const caja = document.createElement("div");
+  caja.id = "panafargo-resultado";
+  Object.assign(caja.style, {
+    position: "fixed",
+    right: "16px",
+    bottom: "16px",
+    zIndex: "2147483647",
+    width: "min(440px, calc(100vw - 32px))",
+    padding: "16px 18px",
+    borderRadius: "10px",
+    background: "#fff",
+    border: `2px solid ${esError ? "#b02a2a" : "#1e7a34"}`,
+    boxShadow: "0 8px 28px rgba(0, 0, 0, 0.25)",
+    color: "#222",
+    font: "14px/1.45 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+    cursor: "pointer",
+  });
+  const t = document.createElement("div");
+  t.style.fontWeight = "600";
+  t.textContent = titulo;
+  const d = document.createElement("div");
+  d.style.marginTop = "4px";
+  d.textContent = detalle;
+  const x = document.createElement("div");
+  x.style.cssText = "margin-top:8px;font-size:12px;color:#666";
+  x.textContent = "Clic para cerrar";
+  caja.append(t, d, x);
+  caja.addEventListener("click", () => caja.remove());
+  document.body.appendChild(caja);
+}
+
+// ---------------- Lectura de red (ver rappi/net-tracker.js) ----------------
+
+function leerRed() {
+  try {
+    const raw = document.documentElement.getAttribute(ATRIBUTO_RED);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function resumenRed() {
+  const r = leerRed();
+  if (!r) return null;
+  return {
+    enVuelo: r.wEnVuelo,
+    escrituras: r.w,
+    ok: r.wOk,
+    fallidas: r.wFail,
+    ultimasFallas: (r.fallas || []).slice(-10),
+    ultimosEventos: (r.eventos || []).slice(-40),
+  };
+}
+
+function detalleRed(r) {
+  if (!r) return "Sin lectura de red; se usa una espera conservadora.";
+  return `Subidas detectadas: ${r.ok} ok, ${r.fallidas} con error, ${r.enVuelo} en curso.`;
+}
+
+/**
+ * Espera a que no haya subidas en curso NI actividad reciente. Solo
+ * entonces es seguro recargar sin cortar imágenes que sigan subiendo.
+ */
+async function esperarRedQuieta(maxMs, alTick) {
+  const inicio = Date.now();
+  while (Date.now() - inicio < maxMs) {
+    if (!extensionViva()) return { quieta: false };
+    const r = leerRed();
+    const ahora = Date.now();
+    const quieta = r
+      ? r.wEnVuelo === 0 && ahora - r.ultimaActividad >= RED_QUIETA_MS
+      : ahora - inicio >= ESPERA_SIN_TRACKER_MS;
+    if (alTick) alTick(resumenRed());
+    if (quieta) return { quieta: true, sinTracker: !r };
+    await dormir(1000);
+  }
+  return { quieta: false };
+}
+
+function redQuietaAhora(desde) {
+  const r = leerRed();
+  return r ? r.wEnVuelo === 0 && Date.now() - r.ultimaActividad >= RED_QUIETA_MS : Date.now() - desde >= ESPERA_SIN_TRACKER_MS;
+}
+
+function recargarParaRefrescar(c, motivo) {
+  c.recargas = (c.recargas || 0) + 1;
+  c.ultimaRecarga = Date.now();
+  c.red = resumenRed();
+  anotar(c, `${motivo} (recarga ${c.recargas}/${MAX_RECARGAS})`);
+  guardarCorrida(c, `${motivo} (recarga ${c.recargas}/${MAX_RECARGAS})`);
+  setTimeout(() => location.reload(), 300);
+}
+
+/** Recarga SOLO si las subidas terminaron. Devuelve true si programó la recarga. */
+async function intentarRecargaSegura(c, panel) {
+  if ((c.recargas || 0) >= MAX_RECARGAS) return false;
+  if (Date.now() - (c.ultimaRecarga || 0) < ESPACIO_ENTRE_RECARGAS_MS) return false;
+  const q = await esperarRedQuieta(MAX_ESPERA_RED_MS, (r) =>
+    panel.actualizar("Esperando a que terminen las subidas de imágenes", `${detalleRed(r)} No se recarga ni se crea nada hasta que terminen.`)
+  );
+  if (!q.quieta) return false;
+  recargarParaRefrescar(c, "Las subidas terminaron; recargando Mi Tienda para ver el estado real");
+  return true;
+}
+
+// ---------------- Inspección de la pantalla de revisión ----------------
+
+function escaparRegex(t) {
+  return t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// El SKU debe aparecer como "palabra completa": 10495 no coincide con 10495-1.
+function regexSku(sku) {
+  return new RegExp(`(^|[^0-9A-Za-z-])${escaparRegex(String(sku))}($|[^0-9A-Za-z-])`);
+}
+
+function elementoVisible(el) {
+  return Boolean(el && (el.offsetParent !== null || el.getClientRects().length > 0));
+}
+
+function dentroDeNuestraUI(el) {
+  return Boolean(el.closest("#panafargo-resultado") || el.closest(SELECTOR_DRAWER));
+}
+
+function encontrarElementoConSku(re) {
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const nodo = walker.currentNode;
+    const padre = nodo.parentElement;
+    if (!padre || ["SCRIPT", "STYLE", "NOSCRIPT"].includes(padre.tagName)) continue;
+    if (dentroDeNuestraUI(padre)) continue;
+    if (re.test(nodo.nodeValue || "") && elementoVisible(padre)) return padre;
+  }
+  for (const campo of document.querySelectorAll("input, textarea")) {
+    if (re.test(campo.value || "") && elementoVisible(campo) && !dentroDeNuestraUI(campo)) return campo;
+  }
+  return null;
+}
+
+// La "fila" del producto es el ancestro más grande que contiene su SKU pero ningún otro SKU del lote.
+function localizarFila(el, otrosRe) {
+  const candidata = el.closest("tr, [role='row'], mat-row, li");
+  if (candidata && !otrosRe.some((re) => re.test(candidata.textContent || ""))) return candidata;
+  let fila = el;
+  for (let i = 0; i < 8; i++) {
+    const padre = fila.parentElement;
+    if (!padre || padre === document.body || padre.tagName === "MAIN") break;
+    if (otrosRe.length === 0 && i >= 3) break;
+    if (otrosRe.some((re) => re.test(padre.textContent || ""))) break;
+    fila = padre;
+  }
+  return fila;
+}
+
+const PATRON_IMAGEN_VACIA = /placeholder|default|no[-_]?image|sin[-_]?imagen|empty/i;
+
+function filaTieneImagen(fila) {
+  const hayMiniatura = Array.from(fila.querySelectorAll("img")).some(
+    (img) => img.complete && img.naturalWidth > 1 && !PATRON_IMAGEN_VACIA.test(img.currentSrc || img.src || "")
+  );
+  if (hayMiniatura) return true;
+  for (const el of fila.querySelectorAll("*")) {
+    const fondo = getComputedStyle(el).backgroundImage;
+    if (fondo && fondo.startsWith("url(") && !PATRON_IMAGEN_VACIA.test(fondo)) return true;
+  }
+  return false;
+}
+
+function filaTieneError(fila) {
+  const texto = normalizarTexto(fila.textContent);
+  if (/sin imagen|falta(n)? (la )?imagen|imagen obligatoria|imagen no (encontrada|cargada)|no se (pudo|encontro)|error|invalid/.test(texto)) {
+    return true;
+  }
+  return Array.from(fila.querySelectorAll(".ng-invalid, [class*='error']")).some(elementoVisible);
+}
+
+/** @returns {Array<{sku, encontrado, tieneImagen, conError}>} un resultado por producto esperado */
+function inspeccionarRevision(productos) {
+  const regexes = productos.map((p) => regexSku(p.sku));
+  return productos.map((p, i) => {
+    const el = encontrarElementoConSku(regexes[i]);
+    if (!el) return { sku: p.sku, encontrado: false, tieneImagen: false, conError: false };
+    const fila = localizarFila(el, regexes.filter((_, j) => j !== i));
+    return { sku: p.sku, encontrado: true, tieneImagen: filaTieneImagen(fila), conError: filaTieneError(fila) };
+  });
+}
+
+function productoCompleto(s) {
+  return s.encontrado && s.tieneImagen && !s.conError;
+}
+
+function describirFaltantes(estado) {
+  return estado
+    .filter((s) => !productoCompleto(s))
+    .map((s) => `${s.sku} (${!s.encontrado ? "no aparece" : s.conError ? "con error" : "sin imagen"})`)
+    .join(", ");
+}
 
 chrome.runtime.onMessage.addListener((mensaje, _sender, sendResponse) => {
   if (mensaje?.tipo === "RAPPI_LIMPIAR_SESION") {
-    const cargaEnCurso = sessionStorage.getItem(CLAVE_REINTENTO_404) !== null;
-    if (!cargaEnCurso) {
-      sessionStorage.removeItem(CLAVE_REINTENTO_404);
-      clearTimeout(timerReintento404);
-      clearInterval(intervaloProgresoReintento404);
-      barraProgresoReintento404?.remove();
-    }
+    const cargaEnCurso = corridaEnCurso();
+    if (!cargaEnCurso) sessionStorage.removeItem(CLAVE_CORRIDA_SESSION);
     sendResponse({ ok: true, cargaEnCurso });
+    return;
+  }
+
+  if (mensaje?.tipo === "RAPPI_ESTADO_CORRIDA") {
+    sendResponse({ ok: true, enCurso: corridaEnCurso(), corrida: leerCorrida() });
     return;
   }
 
@@ -164,7 +426,8 @@ async function subirPlantillaAsociacionYaGenerada(archivoBase64, archivoNombre) 
   return { mensaje: 'Plantilla lista. Revisa los datos y pulsa "Asociar productos" en Mi Tienda para finalizar.' };
 }
 
-async function ejecutarSubida({ xlsxBase64, xlsxNombre, imagenesZipBase64, imagenesZipNombre }) {
+async function ejecutarSubida({ xlsxBase64, xlsxNombre, imagenesZipBase64, imagenesZipNombre, productos, corridaId }) {
+  datosCorridaActual = { productos, corridaId };
   let etapa = "inicio";
   try {
     etapa = "plantilla";
@@ -181,6 +444,9 @@ async function ejecutarSubidaPorEtapas(
   { xlsxBase64, xlsxNombre, imagenesZipBase64, imagenesZipNombre },
   establecerEtapa
 ) {
+  if (corridaEnCurso()) {
+    throw new Error("Ya hay una subida en curso en esta pestaña. Espera a que termine (o cierra la pestaña de Mi Tienda para cancelarla).");
+  }
   if (normalizarTexto(document.body?.innerText).includes("pagina no encontrada")) {
     throw new Error(
       'La pestaña de Mi Tienda ya estaba mostrando "página no encontrada" (residuo de un intento anterior) antes de empezar. Recarga esa pestaña (F5) y vuelve a intentar.'
@@ -325,64 +591,37 @@ async function subirImagenes(
     };
   }
 
-  // ---- Paso 5b: esperar a que Rappi termine de procesar el .zip ----
-  // Se espera la señal real de éxito o error antes de continuar con la creación.
-  establecerEtapa("procesar_zip");
-  const progresoCarga = mostrarProgresoCargaImagenes();
-  let r;
-  try {
-    r = await esperarResultadoProcesamientoZip(600000);
-  } catch (err) {
-    progresoCarga.quitar();
-    throw err;
-  }
-  const traza = describirTraza(r);
+  // ---- Paso 5b: la corrida sigue en segundo plano ----
+  // Ya NO se espera aquí con un contador fijo: se crea el estado de la
+  // corrida y se responde al popup; el seguimiento (espera real, verificación
+  // y creación) corre aparte y sobrevive a recargas de la pestaña.
+  establecerEtapa("seguimiento");
+  const datos = datosCorridaActual || {};
+  const corrida = {
+    id: datos.corridaId || `corrida_${Date.now()}`,
+    fase: "subiendo_imagenes",
+    iniciada: Date.now(),
+    productos: datos.productos || [],
+    recargas: 0,
+    linea: [],
+  };
+  anotar(corrida, "ZIP entregado a Mi Tienda.");
+  guardarCorrida(corrida, "ZIP entregado a Mi Tienda. Esperando a que Rappi procese todas las imágenes…");
 
-  if (r.estado === "exito") {
-    establecerEtapa("crear_productos");
-    progresoCarga.actualizar(
-      "Creando productos en Rappi",
-      "Las imágenes se procesaron. Rappi está registrando los productos."
-    );
-    try {
-      await continuarYCcrearProductos();
-    } finally {
-      progresoCarga.quitar();
-    }
-    return {
-      paso: "productos_creados_pendiente_asociacion",
-      mensaje: `Rappi procesó las imágenes y creó los productos. La asociación queda pendiente para que la realices por separado. ${traza}`,
-    };
+  if (corrida.productos.length === 0) {
+    const mensaje =
+      "La extensión no recibió la lista de productos esperados, así que no puede verificar el lote. No se creó nada.";
+    terminarCorrida(corrida, "abortada", mensaje, true);
+    return { paso: "sin_lista_de_productos", mensaje };
   }
-  progresoCarga.quitar();
-  if (r.estado === "pagina_404") {
-    // Rappi muestra esta pantalla como una falla visual de su propia
-    // app justo después de recibir el ZIP, pero el archivo sí se sube
-    // y se procesa bien del lado del servidor — confirmado a mano:
-    // recargando la pestaña (F5) aparecen los productos con sus
-    // imágenes ya cargadas. El problema es que no sabemos cuánto
-    // tarda ese procesamiento real en terminar (sigue corriendo en el
-    // servidor aunque la vista esté rota), así que no basta una
-    // recarga a tiempo fijo: se usa el esquema de reintentos con
-    // espera de un minuto (ver revisarReintento404AlCargar arriba),
-    // que vuelve a comprobar una vez si la vista sigue rota.
-    sessionStorage.setItem(CLAVE_REINTENTO_404, "1");
-    mostrarProgresoEsperaRecarga();
-    timerReintento404 = setTimeout(() => location.reload(), ESPERAS_REINTENTO_404_MS[0]);
-    return {
-      paso: "imagenes_pagina_404",
-      mensaje: "Las imágenes se están procesando. Puedes seguir el progreso en la pestaña de Mi Tienda.",
-    };
-  }
-  if (r.estado === "error_rappi") {
-    return {
-      paso: "imagenes_error_rappi",
-      mensaje: `Rappi rechazó el ZIP (peso/formato) a los ${r.segundos}s. ${traza}`,
-    };
-  }
+
+  seguirCorridaTrasZip(corrida).catch((err) =>
+    terminarCorrida(corrida, "abortada", `Fallo inesperado: ${err.message}. No se crearon productos.`, true)
+  );
   return {
-    paso: "imagenes_sin_terminar",
-    mensaje: `Pasaron ${r.segundos}s (10 min máx.) y Rappi no mostró éxito ni error. ${traza}`,
+    paso: "corrida_iniciada",
+    mensaje:
+      "ZIP entregado. La extensión espera a que TODAS las imágenes y productos estén completos antes de crear nada; el avance aparece aquí.",
   };
 }
 
@@ -460,102 +699,214 @@ function mostrarProgresoCargaImagenes() {
   };
 }
 
-function mostrarProgresoEsperaRecarga() {
-  const contenedor = document.createElement("div");
-  contenedor.setAttribute("role", "status");
-  contenedor.setAttribute("aria-live", "polite");
-  Object.assign(contenedor.style, {
-    position: "fixed",
-    top: "50%",
-    left: "50%",
-    transform: "translate(-50%, -50%)",
-    zIndex: "2147483647",
-    width: "min(520px, calc(100vw - 32px))",
-    padding: "24px",
-    border: "1px solid #d8dee8",
-    borderRadius: "10px",
-    background: "#fff",
-    boxShadow: "0 8px 28px rgba(0, 0, 0, 0.25)",
-    color: "#222",
-    font: "16px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
-  });
-
-  const titulo = document.createElement("div");
-  titulo.textContent = "Preparando la creación de productos";
-  titulo.style.fontWeight = "600";
-
-  const detalle = document.createElement("div");
-  detalle.textContent = "Espera mientras Mi Tienda se actualiza.";
-  detalle.style.margin = "4px 0 12px";
-
-  const pista = document.createElement("div");
-  Object.assign(pista.style, {
-    height: "20px",
-    overflow: "hidden",
-    borderRadius: "999px",
-    background: "#e5e7eb",
-  });
-  pista.setAttribute("role", "progressbar");
-  pista.setAttribute("aria-label", "Espera para continuar con la creación");
-  pista.setAttribute("aria-valuemin", "0");
-  pista.setAttribute("aria-valuemax", "100");
-
-  const progreso = document.createElement("div");
-  Object.assign(progreso.style, {
-    width: "0%",
-    height: "100%",
-    borderRadius: "inherit",
-    background: "#2c7be5",
-    transition: "width 250ms linear",
-  });
-  pista.appendChild(progreso);
-  contenedor.append(titulo, detalle, pista);
-  document.body.appendChild(contenedor);
-  barraProgresoReintento404 = contenedor;
-
-  const inicio = Date.now();
-  const actualizarProgreso = () => {
-    const proporcion = Math.min(
-      1,
-      (Date.now() - inicio) / DURACION_BARRA_REINTENTO_404_MS
-    );
-    const porcentaje = Math.floor(proporcion * 100);
-    progreso.style.width = `${porcentaje}%`;
-    pista.setAttribute("aria-valuenow", String(porcentaje));
-
-    if (proporcion === 1) {
-      clearInterval(intervaloProgresoReintento404);
-      intervaloProgresoReintento404 = null;
-    }
-  };
-
-  actualizarProgreso();
-  intervaloProgresoReintento404 = setInterval(actualizarProgreso, 250);
+async function continuarDrawer() {
+  const drawer = Array.from(document.querySelectorAll(SELECTOR_DRAWER)).find((elemento) => elemento.offsetParent !== null);
+  if (!drawer) return;
+  const botonContinuar = await esperarBotonContinuarDrawer(drawer, 120000);
+  if (!botonContinuar) {
+    throw new Error('Las imágenes se procesaron, pero "Continuar" no se habilitó en el panel de carga.');
+  }
+  botonContinuar.click();
+  await dormir(1500);
 }
 
-async function continuarYCcrearProductos() {
-  const drawer = Array.from(document.querySelectorAll(SELECTOR_DRAWER))
-    .find((elemento) => elemento.offsetParent !== null);
-  if (drawer) {
-    const botonContinuar = await esperarBotonContinuarDrawer(drawer, 120000);
-    if (!botonContinuar) {
-      throw new Error('Las imágenes se procesaron, pero "Continuar" no se habilitó en el panel de carga.');
+/**
+ * Sigue la corrida después de entregar el ZIP. Reemplaza al contador fijo
+ * de 1 minuto: espera señales reales y nunca crea sin verificar.
+ */
+async function seguirCorridaTrasZip(c) {
+  const panel = mostrarProgresoCargaImagenes();
+  try {
+    c.fase = "subiendo_imagenes";
+    const r = await esperarResultadoProcesamientoZip(10 * 60 * 1000);
+    c.traza = describirTraza(r);
+    anotar(c, `Resultado de la espera del ZIP: ${r.estado} a los ${r.segundos}s. ${c.traza}`);
+
+    if (r.estado === "error_rappi") {
+      terminarCorrida(c, "abortada", `Rappi rechazó el ZIP (peso/formato) a los ${r.segundos}s. No se creó nada. ${c.traza}`, true);
+      return;
     }
-    botonContinuar.click();
+    if (r.estado === "exito") {
+      panel.actualizar("Imágenes procesadas", "Continuando para verificar el lote completo.");
+      await continuarDrawer();
+    } else if (r.estado === "pagina_404") {
+      // Falla visual conocida de Mi Tienda: la vista se rompe pero las subidas
+      // siguen. NO se recarga a ciegas: primero se espera a que terminen.
+      anotar(c, 'Mi Tienda mostró "página no encontrada"; se espera a que terminen las subidas antes de recargar.');
+      if (await intentarRecargaSegura(c, panel)) return; // la corrida se retoma tras la recarga
+    }
+    // "timeout" o recarga no posible: igual se verifica; nada se crea sin pasar la verificación.
+    await verificarYCrear(c, panel);
+  } finally {
+    panel.quitar();
+  }
+}
+
+/**
+ * Compuerta de seguridad: solo pulsa "Crear productos" cuando TODOS los
+ * productos esperados aparecen en pantalla, con imagen y sin error. Si
+ * no se logra en el tiempo máximo, se detiene sin crear nada.
+ */
+async function verificarYCrear(c, panel) {
+  const total = c.productos.length;
+  if (total === 0) {
+    terminarCorrida(c, "abortada", "No hay lista de productos esperados; no se puede verificar. No se creó nada.", true);
+    return;
+  }
+  const inicio = c.inicioVerificacion || (c.inicioVerificacion = Date.now());
+  c.fase = "verificando";
+  guardarCorrida(c, "Verificando que todos los productos y sus imágenes estén completos en Mi Tienda…");
+  let estables = 0;
+  let sinRastro = 0;
+
+  while (Date.now() - inicio < MAX_ESPERA_VERIFICACION_MS) {
+    if (!extensionViva()) return;
+    const texto = normalizarTexto(document.body?.innerText);
+
+    if (texto.includes("pagina no encontrada")) {
+      estables = 0;
+      if (await intentarRecargaSegura(c, panel)) return;
+      await dormir(SONDEO_VERIFICACION_MS);
+      continue;
+    }
+    if (texto.includes("verifica que el peso de cada imagen")) {
+      terminarCorrida(c, "abortada", "Rappi rechazó imágenes por peso/formato. No se crearon productos.", true);
+      return;
+    }
+
+    const estado = inspeccionarRevision(c.productos);
+    c.estadoSku = estado;
+    const completos = estado.filter(productoCompleto).length;
+    panel.actualizar(
+      `Verificando productos: ${completos} de ${total} completos`,
+      `${detalleRed(resumenRed())} No se creará nada hasta que estén todos.`
+    );
+
+    if (completos === total) {
+      estables++;
+      if (estables >= 2) {
+        const resultado = await crearProductosVerificado(c, panel);
+        if (resultado === "terminado") return;
+        estables = 0;
+      }
+      await dormir(2000);
+      continue;
+    }
+    estables = 0;
+
+    // Si Mi Tienda volvió al inicio del flujo, los productos ya no están en pantalla.
+    if (!estado.some((s) => s.encontrado) && detectarEstadoDelFlujo()?.tipo === "plantilla") {
+      sinRastro++;
+      if (sinRastro * SONDEO_VERIFICACION_MS >= 30000) {
+        terminarCorrida(
+          c,
+          "abortada",
+          "Mi Tienda volvió al inicio del flujo y los productos ya no están en pantalla. No se creó nada; revisa Mi Tienda.",
+          true
+        );
+        return;
+      }
+    } else {
+      sinRastro = 0;
+    }
+
+    // Trae el estado real del servidor, pero solo si no hay subidas en curso.
+    if (
+      (c.recargas || 0) < MAX_RECARGAS &&
+      Date.now() - (c.ultimaRecarga || 0) >= ESPACIO_ENTRE_RECARGAS_MS &&
+      redQuietaAhora(inicio)
+    ) {
+      recargarParaRefrescar(c, `Faltan por completar: ${describirFaltantes(estado)}; se refresca el estado`);
+      return;
+    }
+    await dormir(SONDEO_VERIFICACION_MS);
   }
 
-  const botonCrear = await esperarBotonHabilitadoConTexto(TEXTO_BOTON_CREAR_PRODUCTOS, 120000);
-  if (!botonCrear) {
-    throw new Error('No apareció el botón habilitado "Crear productos" después de cargar las imágenes.');
-  }
-  botonCrear.click();
+  const faltan = describirFaltantes(c.estadoSku || inspeccionarRevision(c.productos));
+  terminarCorrida(
+    c,
+    "abortada",
+    `No se creó ningún producto: pasaron ${Math.round(MAX_ESPERA_VERIFICACION_MS / 60000)} min y siguen incompletos: ${faltan}. Revisa Mi Tienda; si todo se ve bien, puedes pulsar "Crear productos" a mano.`,
+    true
+  );
+}
 
-  const pantallaAsociacion = await esperarBotonPorTexto(TEXTO_BOTON_ASOCIAR_PRODUCTOS, 120000);
-  if (!pantallaAsociacion) {
-    throw new Error(
-      'Se pulsó "Crear productos", pero Mi Tienda no confirmó que la creación terminó. Revisa el estado de la página; la asociación no se inició.'
+/** Lee "Creaste N productos" de la pantalla; null si no aparece. */
+function leerConteoCreados() {
+  const m = normalizarTexto(document.body?.innerText).match(/creaste\s+(\d+)\s+producto/);
+  return m ? Number(m[1]) : null;
+}
+
+/** Sondea el conteo hasta que alcance el total o se agote el tiempo; devuelve el mayor valor visto. */
+async function esperarConteoCreados(total, timeoutMs) {
+  const inicio = Date.now();
+  let maximo = null;
+  while (Date.now() - inicio < timeoutMs) {
+    const n = leerConteoCreados();
+    if (n !== null && (maximo === null || n > maximo)) maximo = n;
+    if (maximo !== null && maximo >= total) break;
+    await dormir(500);
+  }
+  return maximo;
+}
+
+
+/** Pulsa "Crear productos" (solo con la verificación aprobada) y confirma el conteo que reporta Rappi. */
+async function crearProductosVerificado(c, panel) {
+  const total = c.productos.length;
+  const boton = await esperarBotonHabilitadoConTexto(TEXTO_BOTON_CREAR_PRODUCTOS, 60000);
+  if (!boton) {
+    anotar(c, '"Crear productos" no está habilitado todavía.');
+    return "reintentar";
+  }
+  // Última comprobación justo antes del clic: la pantalla pudo cambiar.
+  if (!inspeccionarRevision(c.productos).every(productoCompleto)) return "reintentar";
+  const red = leerRed();
+  if (red && red.wEnVuelo > 0) return "reintentar";
+
+  c.fase = "creando";
+  panel.actualizar("Creando productos en Rappi", "Todos los productos y sus imágenes están completos.");
+  guardarCorrida(c, `Verificados ${total} de ${total}. Pulsando "Crear productos"…`);
+  boton.click();
+
+  const pantalla = await esperarBotonPorTexto(TEXTO_BOTON_ASOCIAR_PRODUCTOS, 180000);
+  if (!pantalla) {
+    terminarCorrida(
+      c,
+      "abortada",
+      'Se pulsó "Crear productos" pero Mi Tienda no confirmó que terminó. Revisa su estado; no se reintentó y la asociación no se inició.',
+      true
+    );
+    return "terminado";
+  }
+  // El contador de Rappi ("Creaste N productos") puede mostrar 0 un instante y
+  // actualizarse después: se espera a que llegue al total (o se estabilice).
+  panel.actualizar("Confirmando con Rappi", "Esperando el conteo final de productos creados.");
+  const creados = await esperarConteoCreados(total, 30000);
+  c.creadosRappi = creados;
+  if (creados !== null && creados > 0 && creados < total) {
+    terminarCorrida(
+      c,
+      "incompleta",
+      `Rappi reportó ${creados} de ${total} productos creados. Revisa cuáles faltan en Mi Tienda; la asociación queda pendiente.`,
+      true
+    );
+  } else if (creados === null || creados === 0) {
+    terminarCorrida(
+      c,
+      "completa",
+      `Se pulsó "Crear productos" con los ${total} verificados, pero Rappi no mostró un conteo confiable (${creados === 0 ? "marcó 0" : "sin conteo"}). Confirma en Mi Tienda cuántos quedaron; la asociación queda pendiente.`,
+      false
+    );
+  } else {
+    terminarCorrida(
+      c,
+      "completa",
+      `Rappi creó ${creados} de ${total} productos. La asociación queda pendiente para que la hagas por separado.`,
+      false
     );
   }
+  return "terminado";
 }
 
 function normalizarTexto(t) {

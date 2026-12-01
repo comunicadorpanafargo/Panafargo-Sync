@@ -24,7 +24,7 @@
 import { ESTADOS } from "../utils/model.js";
 import { prepararParaRappi } from "../rappi/rappi-connector.js";
 import { generarXlsxLoteRappi, descargarLoteRappi, blobABase64 } from "../rappi/rappi-batch.js";
-import { construirZipImagenes } from "../rappi/rappi-images-zip.js";
+import { construirZipImagenes, descargarZipImagenesRappi } from "../rappi/rappi-images-zip.js";
 import { generarPlantillaAsociacion } from "../rappi/rappi-association.js";
 import { CATEGORIAS_RAPPI } from "../rappi/rappi-catalog.js";
 import { descargarImagenPrincipal } from "../images/image-handler.js";
@@ -37,6 +37,61 @@ import { logger } from "../utils/logger.js";
 
 // fila = { producto, resultado } donde resultado es lo que devuelve prepararParaRappi
 let filas = [];
+
+const CLAVE_CORRIDA = "panafargo_corrida";
+const FASES_TERMINALES = new Set(["completa", "abortada", "incompleta"]);
+const reportesDescargados = new Set();
+
+/** Muestra el avance de la corrida (lo escribe el content script) y guarda el reporte al terminar. */
+function pintarCorrida(c) {
+  if (!c) return;
+  const mensaje = document.getElementById("mensaje-rappi");
+  mensaje.style.color =
+    c.fase === "completa" ? "#1e7a34" : c.fase === "abortada" || c.fase === "incompleta" ? "#b02a2a" : "#b06a00";
+  mensaje.textContent = c.mensaje || c.fase;
+  if (FASES_TERMINALES.has(c.fase) && !reportesDescargados.has(c.id)) {
+    reportesDescargados.add(c.id);
+    descargarReporteCorrida(c).catch((err) => logger.error("No se pudo guardar el reporte de la corrida.", err));
+  }
+}
+
+async function descargarReporteCorrida(c) {
+  const blob = new Blob([JSON.stringify(c, null, 2)], { type: "application/json" });
+  await chrome.downloads.download({
+    url: URL.createObjectURL(blob),
+    filename: `Panafargo_Rappi/Logs/${c.id}.json`,
+    saveAs: false,
+  });
+}
+
+/** Pregunta a la pestaña de Mi Tienda si tiene una corrida en curso (null si no hay pestaña o script). */
+async function consultarCorridaEnPestana(tab) {
+  try {
+    const r = await chrome.tabs.sendMessage(tab.id, { tipo: "RAPPI_ESTADO_CORRIDA" });
+    return r?.ok ? r : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** Avisos que conviene confirmar antes de subir (no bloquean, pero evitan sorpresas). */
+function revisarAntesDeSubir(listos) {
+  const avisos = [];
+  const porNombre = new Map();
+  for (const f of listos) {
+    const nombre = (f.producto.nombre || "").trim().toLowerCase();
+    if (nombre) porNombre.set(nombre, [...(porNombre.get(nombre) || []), f.producto.sku]);
+  }
+  const repetidos = [...porNombre.values()].filter((skus) => skus.length > 1);
+  if (repetidos.length > 0) {
+    avisos.push(`Tienen el mismo nombre (variantes): ${repetidos.map((s) => s.join(" / ")).join("; ")}. Rappi podría tratarlos como duplicados.`);
+  }
+  const porDefecto = listos.filter((f) => f.resultado.categoriaPapeleriaPorDefecto).map((f) => f.producto.sku);
+  if (porDefecto.length > 0) {
+    avisos.push(`Sin categoría equivalente, irán a "Papelería > Otros": ${porDefecto.join(", ")}.`);
+  }
+  return avisos;
+}
 
 const PATRON_MI_TIENDA = "https://mitienda.rappi.com.co/*";
 const URL_CREACION_PERSONALIZADA = "https://mitienda.rappi.com.co/cms/catalog/bulk-creation/manual/1";
@@ -169,6 +224,13 @@ export function initRappiTab() {
   });
   document.getElementById("btn-generar-lote-rappi").addEventListener("click", generarYDescargarLocal);
   document.getElementById("btn-subir-mi-tienda").addEventListener("click", subirDirectamenteARappi);
+  chrome.storage.onChanged.addListener((cambios, area) => {
+    if (area === "local" && cambios[CLAVE_CORRIDA]?.newValue) pintarCorrida(cambios[CLAVE_CORRIDA].newValue);
+  });
+  encontrarPestanaMiTienda().then(async (tab) => {
+    const estado = tab ? await consultarCorridaEnPestana(tab) : null;
+    if (estado?.enCurso) pintarCorrida(estado.corrida);
+  });
   document.getElementById("input-plantilla-asociacion").addEventListener("change", () => {
     const hayArchivo = document.getElementById("input-plantilla-asociacion").files.length > 0;
     document.getElementById("btn-guardar-plantilla-asociacion").disabled = !hayArchivo;
@@ -438,6 +500,12 @@ async function generarYDescargarLocal() {
       }
     }
 
+    try {
+      await descargarZipImagenesRappi(listos);
+    } catch (err) {
+      logger.error("No se pudo descargar el ZIP de imágenes:", err);
+    }
+
     mensaje.style.color = "#1e7a34";
     mensaje.textContent = `Lote descargado: ${loteId} (${listos.length} producto(s), ${imagenesDescargadas} imagen(es) en Panafargo_Rappi/Imagenes/). Los productos siguen disponibles para subirlos a Rappi.`;
   } catch (err) {
@@ -473,6 +541,20 @@ async function subirDirectamenteARappi() {
       return;
     }
 
+    const estadoPrevio = await consultarCorridaEnPestana(tab);
+    if (estadoPrevio?.enCurso) {
+      mensaje.style.color = "#b06a00";
+      mensaje.textContent = `Ya hay una subida en curso en Mi Tienda (${estadoPrevio.corrida?.fase}). Espera a que termine o cierra esa pestaña para cancelarla.`;
+      return;
+    }
+
+    const avisos = revisarAntesDeSubir(listos);
+    if (avisos.length > 0 && !confirm(`Antes de subir, revisa:\n\n- ${avisos.join("\n- ")}\n\n¿Continuar de todos modos?`)) {
+      mensaje.style.color = "#b06a00";
+      mensaje.textContent = "Subida cancelada. No se tocó Mi Tienda.";
+      return;
+    }
+
     mensaje.style.color = "#222";
     mensaje.textContent = "Generando plantilla y empaquetando imágenes...";
     const loteId = `lote_rappi_${Date.now()}`;
@@ -488,6 +570,8 @@ async function subirDirectamenteARappi() {
         xlsxNombre: `${loteId}.xlsx`,
         imagenesZipBase64: await blobABase64(blobZip),
         imagenesZipNombre: `${loteId}_imagenes.zip`,
+        productos: listos.map((f) => ({ sku: f.producto.sku, nombre: f.producto.nombre })),
+        corridaId: loteId,
       });
     } catch (errEnvio) {
       if (/Receiving end does not exist|Could not establish connection/i.test(errEnvio.message || "")) {
@@ -507,12 +591,9 @@ async function subirDirectamenteARappi() {
       throw new Error(respuesta.error || "La automatización falló en Mi Tienda.");
     }
 
-    mensaje.style.color =
-      respuesta.paso === "imagenes_error_rappi"
-        ? "#b02a2a"
-        : respuesta.paso === "imagenes_sin_terminar"
-          ? "#b06a00"
-          : "#1e7a34";
+    // El avance real llega después desde el content script (storage.onChanged → pintarCorrida).
+    const termino = respuesta.paso === "corrida_iniciada";
+    mensaje.style.color = termino ? "#b06a00" : "#b02a2a";
     mensaje.textContent = respuesta.mensaje || respuesta.paso;
   } catch (err) {
     logger.error(err);

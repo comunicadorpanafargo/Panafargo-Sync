@@ -1,3 +1,5 @@
+import { limpiarHtml } from "./descripciones.js";
+
 // ============================================================
 // utils/model.js
 // ============================================================
@@ -144,20 +146,4 @@ function construirPresentacion(peso) {
   const unidades = { GRAMS: "g", KILOGRAMS: "kg", OUNCES: "oz", POUNDS: "lb" };
   const unidad = unidades[peso.unit] || String(peso.unit).toLowerCase();
   return `${peso.value}${unidad}`;
-}
-
-/**
- * Quita etiquetas HTML básicas del campo descriptionHtml de Shopify,
- * dejando texto plano legible para la Descripción de Rappi.
- */
-function limpiarHtml(html) {
-  if (!html) return null;
-  return html
-    .replace(/<\/(p|li|br|div)>/gi, "\n")
-    .replace(/<li[^>]*>/gi, "- ")
-    .replace(/<[^>]+>/g, "")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
 }

@@ -50,6 +50,8 @@ export async function construirZipImagenes(filasListas) {
 
   const zip = new window.JSZip();
   let cantidadImagenes = 0;
+  const manifiesto = [];
+  const problemas = [];
 
   for (const { producto } of filasListas) {
     if (!producto.imagen_principal) continue; // ya bloqueado antes en el validador
@@ -79,8 +81,15 @@ export async function construirZipImagenes(filasListas) {
         continue;
       }
       const tipoMime = (respuesta.headers.get("content-type") || "").split(";", 1)[0].toLowerCase();
-      const { bytes: bytesFinales, extension } = await normalizarImagen(bytes, tipoMime, producto.sku);
-      zip.file(`${producto.sku}${sufijo}${extension}`, bytesFinales);
+      const { bytes: bytesFinales, extension, excede } = await normalizarImagen(bytes, tipoMime, producto.sku);
+      if (excede) {
+        // Rappi rechazaría esta imagen (> 1 MB). La principal bloquea el lote; la secundaria se omite.
+        if (indice === 0) problemas.push(`${producto.sku} (${Math.round(bytesFinales.byteLength / 1024)} KB)`);
+        continue;
+      }
+      const archivo = `${producto.sku}${sufijo}${extension}`;
+      zip.file(archivo, bytesFinales);
+      manifiesto.push({ sku: producto.sku, archivo, bytes: bytesFinales.byteLength, principal: indice === 0 });
       cantidadImagenes++;
     }
   }
@@ -88,8 +97,21 @@ export async function construirZipImagenes(filasListas) {
   if (cantidadImagenes === 0) {
     throw new Error("No se pudo incluir ninguna imagen en el ZIP del lote.");
   }
+  if (problemas.length > 0) {
+    throw new Error(
+      `Imagen principal por encima de 1 MB aunque se comprimió (Rappi la rechazaría): ${problemas.join(", ")}. No se subió nada; cambia la imagen en Shopify.`
+    );
+  }
+  const sinPrincipal = filasListas
+    .filter(({ producto }) => producto.imagen_principal && !manifiesto.some((m) => m.sku === producto.sku && m.principal))
+    .map(({ producto }) => producto.sku);
+  if (sinPrincipal.length > 0) {
+    throw new Error(`El ZIP quedó sin imagen principal para: ${sinPrincipal.join(", ")}. No se subió nada.`);
+  }
 
-  return zip.generateAsync({ type: "blob" });
+  const blob = await zip.generateAsync({ type: "blob" });
+  blob.manifiesto = manifiesto;
+  return blob;
 }
 
 /**
@@ -105,7 +127,7 @@ async function normalizarImagen(bytes, tipoMime, sku) {
   const demasiadoGrande = bytes.byteLength > LIMITE_BYTES_IMAGEN;
 
   if (formatoValido && !demasiadoGrande) {
-    return { bytes: new Uint8Array(bytes), extension: `.${extensionOriginal}` };
+    return { bytes: new Uint8Array(bytes), extension: `.${extensionOriginal}`, excede: false };
   }
 
   const bitmap = await createImageBitmap(new Blob([bytes]));
@@ -118,7 +140,7 @@ async function normalizarImagen(bytes, tipoMime, sku) {
     canvas.getContext("2d").drawImage(bitmap, 0, 0, ancho, alto);
     const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: calidad });
     if (blob.size <= LIMITE_BYTES_IMAGEN) {
-      return { bytes: new Uint8Array(await blob.arrayBuffer()), extension: ".jpg" };
+      return { bytes: new Uint8Array(await blob.arrayBuffer()), extension: ".jpg", excede: false };
     }
     if (calidad > 0.5) {
       calidad -= 0.15;
@@ -134,7 +156,11 @@ async function normalizarImagen(bytes, tipoMime, sku) {
   const canvasFinal = new OffscreenCanvas(ancho, alto);
   canvasFinal.getContext("2d").drawImage(bitmap, 0, 0, ancho, alto);
   const blobFinal = await canvasFinal.convertToBlob({ type: "image/jpeg", quality: 0.5 });
-  return { bytes: new Uint8Array(await blobFinal.arrayBuffer()), extension: ".jpg" };
+  return {
+    bytes: new Uint8Array(await blobFinal.arrayBuffer()),
+    extension: ".jpg",
+    excede: blobFinal.size > LIMITE_BYTES_IMAGEN,
+  };
 }
 
 function detectarExtensionImagen(buffer, tipoMime, sku) {
